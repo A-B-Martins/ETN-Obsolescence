@@ -1,0 +1,388 @@
+
+import re, json, pyodbc
+from pathlib import Path
+
+from scripts.utils import *
+from scripts.maximo_querier import *
+from scripts.formatted_logger import LoggingLevel, get_logger
+
+logger = get_logger(LoggingLevel.DEBUG, "py.run")
+color_important = "\x1b[38;5;10m"
+
+def print_results(views, index:int=0):
+	for key in views.keys():
+		if views[key] is not None:
+			print(f"{key}: len {views[key].len}")
+			print(views[key].row(index))
+			print()
+
+def get_query_parameters(cursor, query_name):
+	try:
+		# Get parameter details
+		params = []
+		columns = cursor.procedureColumns(procedure=query_name)
+		
+		for col in columns:
+			if col.column_type in (pyodbc.SQL_PARAM_INPUT, pyodbc.SQL_PARAM_INPUT_OUTPUT):
+				params.append({
+					'name': col.column_name,
+					'type': col.type_name,
+					'data_type': col.data_type,
+					'nullable': col.nullable
+				})
+		return params
+	except pyodbc.Error:
+		return None  # Function not supported by driver
+
+def print_params(table, params):
+	if params:
+		logger.debug(f"Parameters needed for {table}:")
+		for p in params:
+			logger.debug(f"- {p['name']} ({p['type']})")
+	else:
+		logger.debug("Could not retrieve parameters - try alternative methods")
+
+"""
+ETO
+	view ETO_CONS_GER
+		STATUS: APROVADO
+SMT
+	view? SMT_CONS_GERAL
+PSI
+	view PSI_CONS_GERAL
+	view PSI_CONS_REGISTRO(?)
+		db.cursor.execute("{CALL PSI_CONS_REGISTRO(?)}", ("0001.06",))
+			ITEMOBSNAO
+			ITEMOBSSIM
+SMP
+	table SMP_GERAL
+		PRIORIDADE: "II-H" or "6"
+
+	SMP_CONS_REGISTRO(?)
+		DESCRICAO:
+			match keywords "obsolescência", "obsoleto", "descontinuado(s) pelo fabricante", "descontinuado", "não foi encontrado item substituto"
+MP
+	MODPROJ_CONSGERAL ?
+"""
+
+obso_regexes = [
+	# obsolescência, obsoleto.
+	r"(?i)[o]+\s*[b]+\s*[s]+\s*[o]+\s*[l]+\s*[e]+\s*(?:(?:[s]+\s*[c]+\s*[êeéè]+\s*[n]+\s*[c]+\s*[i]+\s*[a]+\s*)|(?:[t]+\s*[o]+))",
+	# descontinuado(s) pelo fabricante
+	r"(?i)[d]+\s*[e]+\s*[s]+\s*[c]+\s*[o]+\s*[n]+\s*[t]+\s*[i]+\s*[n]+\s*[u]+\s*[a]+\s*[d]+\s*[o]+\s*[s]*\s*[p]+\s*[e]+\s*[l]+\s*[oa]+\s*[f]+\s*[a]+\s*[b]+\s*[r]+\s*[i]+\s*[c]+\s*[a]+\s*[n]+\s*[t]+\s*[e]+\s*",
+	# não (foi) encontrado (item) substituto
+	r"(?i)[n]+\s*[ãaâáà]+\s*[o]+\s*(?:(?:[f]+\s*[o]+\s*[i]+\s*)|(?:[f]+\s*[o]+\s*[r]+\s*[a]+\s*[m]+\s*))?[e]+\s*[n]+\s*[c]+\s*[o]+\s*[n]+\s*[t]+\s*[r]+\s*[a]+\s*[d]+\s*[o]+\s*[s]*\s*(?:[i]+\s*[t]+\s*[e]+\s*[m]+\s*[s]*\s*)?[s]+\s*[u]+\s*[b]+\s*[s]+\s*[t]+\s*[i]+\s*[t]+\s*[u]+\s*[t]+\s*[o]+\s*[s]*",
+]
+
+def run(db, crit_checker):
+	### Fetch data ###
+	logger.info("Obtendo ETOs")
+	eto = db.get_table("ETO_CONS_GER")
+	
+	logger.info("Obtendo PSIs")
+	psi = db.get_table("PSI_CONS_GERAL")
+	psi_extra_columns = {'ITEMOBSSIM': []}
+	for psi_i in psi.row():
+		# if psi_i['STATUS'].strip() in ["CANCELADO", "ENCERRADO"]:
+		try:
+			psi_reg = db.call_view("PSI_CONS_REGISTRO", [psi_i['SEQNUM'].strip()]).row()[0]
+			
+			# for key, value in psi_reg.items():
+				# if key in psi_extra_columns: psi_extra_columns[key].append(value)
+				# else: psi_extra_columns[key] = [value]
+			
+			psi_extra_columns["ITEMOBSSIM"].append(psi_reg["ITEMOBSSIM"])
+		except ValueError as e:
+			logger.error(f"Unable to find PSI {psi_i["SEQNUM"]} through PSI_CONS_REGISTRO. {e}.")
+			psi_extra_columns["ITEMOBSSIM"].append(None)
+		except pyodbc.Error as e:
+			logger.error(f"{psi_i["SEQNUM"]}: {e}")
+
+	for key, value in psi_extra_columns.items():
+		psi.add_column(key, value)
+	
+	logger.info("Obtendo SMPs")
+	smp = db.get_table("SMP_GERAL")
+	
+	logger.info("Obtendo MPs")
+	mp = read_excel(file="./input/PMs.xls", headers=["N ORIGEM", "FASE"], usecols="H, Q")
+	mp_2 = read_excel("./input/Classificção de MPs qnt obsolescência.xlsx", headers=["MP", "OBSO", "SYS"], usecols="A, B, C")
+	logger.info("")
+
+	logger.info("Obtendo SMTs")
+	smt = read_excel("./input/1. SMT PENDENTE DE ENCERRAMENTO.xlsx", headers=["SMT", "SYS", "OBSO"], usecols="B, D, N")
+	logger.info("")
+
+	### MP analysis ###
+	logger.info(f"=== Análise MPs ===")
+	mp_count = 0
+	mp_priority_count = {}
+	mp_none_count = 0
+	mp_smp_list = []
+
+	mp_smp_closed_count = 0
+	mp_smp_closed_obso_count = 0
+	mp_smp_closed_obso_list = []
+	mp_smp_closed_no_priority_class = [] # SMP with blank PRIORIDADE field
+	mp_smp_not_found = []
+	mp_smp_closed_obso_no_priority_class_list = []
+	mp_smp_needs_manual_check = {"vários": [], "ERROR!": []}
+
+	# Loop MPs from spreadsheet
+	for mp_2_i in mp_2.row():
+		if mp_2_i['OBSO'].strip().upper() in ["SIM"]:
+			classcrit = crit_checker.check_classcrit(mp_2_i, "SYS")
+			if classcrit in mp_priority_count: mp_priority_count[classcrit] += 1
+			else: mp_priority_count[classcrit] = 1
+
+	logger.debug(mp_priority_count)
+
+	# Loop MPs with SMP origin
+	for mp_i in mp.row():
+		# Select only active ones
+		if mp_i['FASE'].strip() not in ['0/ CANCELADO', '0/ ENCERRADO']:
+			mp_count += 1
+			mp_smp = str(mp_i['N ORIGEM']).strip()
+			
+			# Check if smp number is blank
+			if mp_smp in ["", "None"]:
+				mp_none_count += 1
+				logger.warning(f"None: {mp_i['N ORIGEM']}")
+			else:
+				delta = 6 - len(mp_smp)
+				mp_smp = "0"*delta + mp_smp
+				mp_smp = mp_smp[:4] + "." + mp_smp[4:]
+				mp_smp_list.append(mp_smp)
+
+			found = False
+			for smp_i in smp.row():
+				# Find smp in smp table
+				if mp_smp == smp_i["SEQSMP"].strip():
+					# Check if it's CANCELADO or ENCERRADO
+					if smp_i["STATUS"].strip() in ["CANCELADO", "ENCERRADO"]:
+						mp_smp_closed_count += 1
+						
+						# Check if priority is not empty and is II-H or 6
+						if smp_i["PRIORIDADE"] is not None:
+							if smp_i["PRIORIDADE"].strip() in ["II-H", "II - H", "II- H", "II -H", "6"]:
+								# smp is CANCELADO and OBSOLESCENCE priority
+								mp_smp_closed_obso_count += 1
+								mp_smp_closed_obso_list.append(smp_i)
+								classcrit = crit_checker.check_classcrit(smp_i)
+								if classcrit in mp_priority_count: mp_priority_count[classcrit] += 1
+								else: mp_priority_count[classcrit] = 1
+								if classcrit in mp_smp_needs_manual_check: mp_smp_needs_manual_check[classcrit].append(smp_i)
+						else:
+							# SMP has no priority class, save at list
+							mp_smp_closed_no_priority_class.append(smp_i)
+							
+							# check SMP descrição field for mentions about obsolescence
+							try:
+								smp_reg = db.call_view("SMP_CONS_REGISTRO", [smp_i['SEQSMP'].strip()]).row()[0]
+								for pattern in obso_regexes:
+									# if mention found, count and save at list.
+									if re.findall(pattern, smp_reg["DESCRICAO"]):
+										mp_smp_closed_obso_count += 1
+										mp_smp_closed_obso_no_priority_class_list.append(smp_i)
+										classcrit = crit_checker.check_classcrit(smp_i)
+										if classcrit in mp_priority_count: mp_priority_count[classcrit] += 1
+										else: mp_priority_count[classcrit] = 1
+										if classcrit in mp_smp_needs_manual_check: mp_smp_needs_manual_check[classcrit].append(smp_i)
+							except pyodbc.Error as e:
+								logger.error(f"{smp_i["SEQSMP"]}: {e}")
+					
+					found = True
+					break
+			
+			if not found:
+				# Save SMP not found on smp list
+				mp_smp_not_found.append(mp_smp)
+
+	logger.info(f"MPs ATIVAS com origem em SMP: {mp_count}")
+	logger.info(f"MPs ATIVAS com origem em SMP ENCERRADA: {mp_smp_closed_count}")
+	
+	logger.info(f"MPs ATIVAS com origem em SMP ENCERRADA e PRIORIDADE em BRANCO: {len(mp_smp_closed_no_priority_class)}")
+	if len(mp_smp_closed_no_priority_class) > 0:
+		logger.warning(f"\tSMPs: {[smp["SEQSMP"] for smp in mp_smp_closed_no_priority_class]}")
+	
+	logger.info(f"MPs ATIVAS com origem em SMP ENCERRADA e PRIORIDADE em BRANCO analisadas como OBSOLESCÊNCIA: {len(mp_smp_closed_obso_no_priority_class_list)}")
+	if len(mp_smp_closed_obso_no_priority_class_list) > 0:
+		logger.warning(f"\tSMPs: {[smp["SEQSMP"] for smp in mp_smp_closed_obso_no_priority_class_list]}")
+	
+	logger.info(f"{color_important}Total de MPs ATIVAS com origem em SMP ENCERRADA e PRIORIDADE OBSOLESCÊNCIA: {mp_smp_closed_obso_count}\nCriticidades: {mp_priority_count}")
+
+	### SMP analysis ###
+	logger.info(f"\n=== Análise SMPs ===")
+	smp_active_count = 0
+	smp_priority_count = {}
+	smp_active_obso_count = 0
+	smp_active_obso_list = []
+	smp_active_no_priority_class = []
+	smp_active_obso_no_priority_class_list = []
+	smp_needs_manual_check = {"vários": [], "ERROR!": []}
+
+	for smp_i in smp.row():
+		if smp_i["STATUS"].strip() not in ["CANCELADO", "ENCERRADO"]:
+			smp_active_count += 1
+			
+			if smp_i["PRIORIDADE"] is not None:
+				if smp_i["PRIORIDADE"].strip() in ["II-H", "II - H", "II- H", "II -H", "6"]:
+					smp_active_obso_count += 1
+					smp_active_obso_list.append(smp_i)
+					classcrit = crit_checker.check_classcrit(smp_i)
+					if classcrit in smp_priority_count: smp_priority_count[classcrit] += 1
+					else: smp_priority_count[classcrit] = 1
+					if classcrit in smp_needs_manual_check: smp_needs_manual_check[classcrit].append(smp_i)
+			else:
+				smp_active_no_priority_class.append(smp_i)
+							
+				# check SMP descrição field for mentions about obsolescence
+				try:
+					smp_reg = db.call_view("SMP_CONS_REGISTRO", [smp_i['SEQSMP'].strip()]).row()[0]
+					for pattern in obso_regexes:
+						# if mention found, count and save at list.
+						if re.findall(pattern, smp_reg["DESCRICAO"]):
+							smp_active_obso_count += 1
+							smp_active_obso_no_priority_class_list.append(smp_i)
+							classcrit = crit_checker.check_classcrit(smp_i)
+							if classcrit in smp_priority_count: smp_priority_count[classcrit] += 1
+							else: smp_priority_count[classcrit] = 1
+							if classcrit in smp_needs_manual_check: smp_needs_manual_check[classcrit].append(smp_i)
+				except pyodbc.Error as e:
+					logger.error(f"{smp_i["SEQSMP"]}: {e}")
+
+	logger.info(f"SMPs ATIVAS: {smp_active_count}")
+	
+	logger.info(f"SMPs ATIVAS com PRIORIDADE em branco: {len(smp_active_no_priority_class)}")
+	if len(smp_active_no_priority_class) > 0:
+		logger.warning(f"\tSMPs: {[smp["SEQSMP"] for smp in smp_active_no_priority_class]}")
+
+	logger.info(f"SMPs ATIVAS com PRIORIDADE em branco analisadas como OBSOLESCÊNCIA: {len(smp_active_obso_no_priority_class_list)}")
+	if len(smp_active_obso_no_priority_class_list) > 0:
+		logger.warning(f"\tSMPs: {[smp["SEQSMP"] for smp in smp_active_obso_no_priority_class_list]}")
+	
+	logger.info(f"{color_important}Total de SMPs ATIVAS com PRIORIDADE OBSOLESCÊNCIA: {smp_active_obso_count}\nCriticidades: {smp_priority_count}")
+
+	### PSI analysis ###
+	logger.info(f"\n=== Análise PSIs ===")
+	psi_closed_count = 0
+	psi_closed_obso_count = 0
+	psi_priority_count = {}
+	psi_needs_manual_check = {"vários": [], "ERROR!": []}
+
+	for psi_i in psi.row():
+		if psi_i['STATUS'].strip() in ["CANCELADO", "ENCERRADO", "ENCERRANDO"]:
+			psi_closed_count += 1
+
+			if psi_i["ITEMOBSSIM"]:
+				psi_closed_obso_count += 1
+				classcrit = crit_checker.check_classcrit(psi_i, 'ITEMKKS')
+				if classcrit in psi_priority_count: psi_priority_count[classcrit] += 1
+				else: psi_priority_count[classcrit] = 1
+				if classcrit in psi_needs_manual_check: psi_needs_manual_check[classcrit].append(psi_i)
+
+	logger.info(f"PSIs ENCERRADOS: {psi_closed_count}")
+	logger.info(f"{color_important}Total de PSIs ENCERRADOS com OBSOLESCÊNCIA: {psi_closed_obso_count}\nCriticidades: {psi_priority_count}")
+
+	### ETO Analysis ###
+	logger.info(f"\n=== Análise ETOs ===")
+	eto_approded_count = 0
+	eto_approved_obso = 0
+	eto_priority_count = {}
+	eto_needs_manual_check = {"vários": [], "ERROR!": []}
+
+	for eto_i in eto.row():
+		if eto_i["STATUS"].strip() in ["APROVADO"]:
+			eto_approded_count += 1
+			
+			if "Obsolescência" in str(eto_i["RELACAO1"]).strip():
+				eto_approved_obso += 1
+
+				classcrit = crit_checker.check_classcrit(eto_i)
+				if classcrit in eto_priority_count: eto_priority_count[classcrit] += 1
+				else: eto_priority_count[classcrit] = 1
+				if classcrit in eto_needs_manual_check: eto_needs_manual_check[classcrit].append(eto_i)
+
+	logger.info(f"ETOs aprovados: {eto_approded_count}")
+	logger.info(f"{color_important}Total de ETOs aprovados com OBSOLESCÊNCIA: {eto_approved_obso}\nCriticidades: {eto_priority_count}")
+
+	### SMT Analysis ###
+	logger.info(f"\n=== Análise SMTs ===")
+	smt_obsol = 0
+	smt_priority_count = {}
+
+	# Loop MPs from spreadsheet
+	for smt_i in smt.row():
+		if smt_i['OBSO'].strip().upper() in ["SIM"]:
+			classcrit = crit_checker.check_classcrit(smt_i, "SYS")
+			if classcrit in smt_priority_count: smt_priority_count[classcrit] += 1
+			else: smt_priority_count[classcrit] = 1
+
+	logger.debug(smt_priority_count)
+
+	### Dump data ###
+	with open(f"{Path(__file__).resolve().parent}/data_dump/results.json", 'w', encoding="utf-8-sig") as file:
+		json.dump(
+			{
+				"ETO": eto_priority_count,
+				"SMT": smt_priority_count,
+				"PSI": psi_priority_count,
+				"SMP": smp_priority_count,
+				"MP": mp_priority_count
+			},
+			file, indent=4, ensure_ascii=False)
+
+	### print items that need manual check ###
+	logger.info("\n=== Verificação manual necessária ===")
+	for d, group, d_key in [(eto_needs_manual_check, "ETOs", "ETO"), (psi_needs_manual_check, "PSIs", "SEQNUM"), (smp_needs_manual_check, "SMPs", "SEQSMP"), (mp_smp_needs_manual_check, "MP's SMPs", "SEQSMP")]:
+		nl = False
+		
+		for key in d.keys():
+			if d[key]:
+				logger.info(f"{color_important}{group} {key}: {[item[d_key] for item in d[key]]}")
+				nl = True
+
+		if nl: logger.info("")
+
+if __name__=="__main__":
+	with MDE() as db, MaximoQuerier(query_from_history=False, endpoint=1) as mx_db:
+		crit_checker = Classcrit(mx_db)
+		run(db, crit_checker)
+		crit_checker.close()
+
+	# _views=db.list_views(False)
+	# tables=db.list_tables(False)
+
+	# views = {}
+	# for view in [*tables, *_views]:
+	# 	if True or view.find("") != -1:
+	# 		logger.info(f"Fetching {view}")
+			
+	# 		try:
+	# 			rows = db.get_table(view)
+	# 		except (pyodbc.Error, ValueError) as e:
+	# 			params = get_query_parameters(db.cursor, view)
+	# 			print_params(view, params)
+	# 			logger.debug("")
+			
+	# 		if rows is not None and rows.len >= 960 and rows.len <= 970:
+	# 			views[view] = rows
+
+	# print_results(views, 0)
+
+	# params = get_query_parameters(db.cursor, "PSI_CONS_REGISTRO")
+	# print(f"Required parameters: {[p['name'] for p in params]}")
+
+
+
+	# db.cursor.execute("{CALL PSI_CONS_REGISTRO(?)}", ("0001.06",))
+
+	# column_names = [column[0] for column in db.cursor.description]
+	# print("Column names:", column_names)
+
+	# results = db.cursor.fetchall()
+
+	# for row in results:
+	# 	for i, value in enumerate(row):
+	# 		print(f"{column_names[i]}: {value}")
+	# 	print("---")

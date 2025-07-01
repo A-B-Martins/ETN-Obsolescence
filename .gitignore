@@ -1,0 +1,19 @@
+# hidden directories such as .venv and .postgres
+.*/
+
+# git
+commit.txt
+
+# python
+__pycache__/
+
+# sublime text project files
+*.sublime-project
+*.sublime-workspace
+
+# .json dumps
+*.json
+
+# input and output
+input/
+output/
