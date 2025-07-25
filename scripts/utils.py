@@ -1,5 +1,6 @@
 import pyodbc, re, json
 import pandas as pd
+from datetime import datetime
 from pathlib import Path
 from scripts.formatted_logger import LoggingLevel, get_logger
 
@@ -311,7 +312,8 @@ class Classcrit:
 			else:
 				classcrit = "vários"
 		else:
-			logger.debug(f"{config_data[key]}: System field is None")
+			pass
+			# logger.debug(f"{config_data[key]}: System field is None")
 
 		if classcrit in ["None", "vários", "ERROR!"]: classcrit = "NA"
 		return classcrit
@@ -443,3 +445,9 @@ def verify_tables():
 		# print(f"Required parameters: {[p['name'] for p in params]}")
 
 	return (_views, tables)
+
+def get_month_year_string():
+	now = datetime.now()
+	month_num = now.strftime("%m")     # Two-digit month
+	year_num = now.strftime("%y")      # Gets last two digits of the year
+	return f"{month_num}/{year_num}"

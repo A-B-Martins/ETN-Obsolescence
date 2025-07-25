@@ -17,3 +17,6 @@ __pycache__/
 # input and output
 input/
 output/
+
+# others
+inputs_about.txt
