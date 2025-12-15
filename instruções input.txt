@@ -1,0 +1,14 @@
+
+Copiar arquivo "1. SMT PENDENTE DE ENCERRAMENTO.xlsx" para o diretorio "input":
+	\\helio\dddo_root\CONFIGURAÇÃO\CONFIG A2\Suporte da Configuração\CONTROLE _ SMT
+
+Consultar CONFIG e salvar consulta como "PMs.xls" no diretorio "input":
+	Modificação de projetos -> consulta geral -> filtrar por origem SMP -> imprimir resultados -> exportar excel e salvar como PMs.xls
+
+Consultar CONFIG e salvar consulta como "CIMP & tech CONFIG.xlsx" no diretorio "input":
+	Modificação de projetos -> consulta geral -> filtrar excluindo encerrados e cancelados, e filtrar excluindo tudo que não for origem CIMP e nem melhoria técnica.
+
+Executar scripts em ordem:
+	executar "iniciar_processamento_CIMP&tec.bat"
+	executar "iniciar_coleta_de_dados.bat"
+	executar "iniciar_geração_de_gráficos.bat"

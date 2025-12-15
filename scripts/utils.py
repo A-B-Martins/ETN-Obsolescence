@@ -1,6 +1,7 @@
 import pyodbc, re, json
 import pandas as pd
 from datetime import datetime
+from dateutil.relativedelta import relativedelta
 from pathlib import Path
 from scripts.formatted_logger import LoggingLevel, get_logger
 
@@ -446,8 +447,88 @@ def verify_tables():
 
 	return (_views, tables)
 
-def get_month_year_string():
-	now = datetime.now()
+def get_month_year_string(offset=0):
+	now = datetime.now() + relativedelta(months=offset)
 	month_num = now.strftime("%m")     # Two-digit month
 	year_num = now.strftime("%y")      # Gets last two digits of the year
 	return f"{month_num}/{year_num}"
+
+def get_month_year_list(start_date, end_date):
+	"""
+	Generate a list of strings in format 'mm/yy' for every month between two dates.
+	
+	Args:
+		start_date (datetime.datetime): Start date
+		end_date (datetime.datetime): End date
+	
+	Returns:
+		list: List of strings in format 'mm/yy'
+	"""
+	# Ensure start_date is before end_date
+	if start_date > end_date:
+		start_date, end_date = end_date, start_date
+	
+	# Normalize to first day of month for both dates
+	current = start_date.replace(day=1)
+	end = end_date.replace(day=1)
+	
+	result = []
+	
+	while current <= end:
+		# Format as mm/yy (zero-padded month, 2-digit year)
+		month_year_str = current.strftime("%m/%y")
+		result.append(month_year_str)
+		
+		# Move to next month
+		current += relativedelta(months=1)
+	
+	return result
+
+def get_month_year_list_offset(start_date, months):
+	"""
+	Generate a list of 'mm/yy' strings starting from the given date and spanning
+	the specified number of months (inclusive of start month).
+	
+	Args:
+		start_date (datetime.datetime): The reference date
+		months (int): Number of months to include (can be negative or positive).
+					 The list always includes the start_date's month.
+					 If months=0, returns only the current month.
+					 If months > 0, includes future months.
+					 If months < 0, includes past months.
+	
+	Returns:
+		list: List of strings in format 'mm/yy'
+	
+	Examples:
+		months=-11 → current month + 11 previous months (12 total)
+		months=3  → current month + 3 next months (4 total)
+	"""
+	# Normalize to first day of the month for consistency
+	current = start_date.replace(day=1)
+	
+	result = []
+	
+	if months >= 0:
+		# Include current month and next 'months' months
+		for i in range(months + 1):
+			date = current + relativedelta(months=i)
+			result.append(date.strftime("%m/%y"))
+	else:
+		# months < 0: Include current month and previous |months| months
+		for i in range(abs(months) + 1):
+			date = current - relativedelta(months=abs(months) - i)
+			result.append(date.strftime("%m/%y"))
+	
+	return result
+
+def check_psi(db, psi_list:list):
+	psi_results = {}
+	
+	for psi in psi_list:
+		q=db.call_view("PSI_CONS_REGISTRO", [str(psi).strip()]).row()[0]
+		psi_results[psi] = {'DESCRITEM': q['DESCRITEM'], 'RAZAOSUB': q['RAZAOSUB']}
+
+	with open(f'{Path(__file__).resolve().parent.parent}/output/psi_results.json', 'w', encoding='utf-8') as file:
+		json.dump(psi_results, file, indent="\t", ensure_ascii=False)
+		print("Data updated successfully at ./output/psi_results.json")

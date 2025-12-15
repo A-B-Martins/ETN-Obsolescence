@@ -3,18 +3,26 @@
 import math
 import os
 import json
-from datetime import datetime
-from collections import defaultdict
 
+from datetime import datetime
+from dateutil.relativedelta import relativedelta
+
+from matplotlib.gridspec import GridSpec
+from matplotlib.ticker import MaxNLocator
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 import matplotlib.dates as mdates
 import numpy as np
-from matplotlib.gridspec import GridSpec
+import matplotlib.cm as cm
 
-def generate_individual_pie_charts(data_dict, color_map=None, figsize=(6, 6), two_pointer=False, labels_graph={}, labels_legend={}):
+from scripts.utils import get_month_year_list_offset
+
+def generate_individual_pie_charts(data_dict, color_map=None, figsize=(6, 6), two_pointer=False, labels_graph={}, labels_legend={}, bg_color=None):
 	# Get most recent month's data
 	data_dict = data_dict[sorted([datetime.strptime(d, "%m/%y") for d in data_dict.keys()])[-1].strftime("%m/%y")]
+
+	# Get current date in mm/yy format for timestamp
+	current_date = (datetime.now() - relativedelta(months=1)).strftime("%m/%y")
 
 	# Create output directories
 	os.makedirs('output', exist_ok=True)
@@ -29,8 +37,18 @@ def generate_individual_pie_charts(data_dict, color_map=None, figsize=(6, 6), tw
 		colors = plt.cm.Set3.colors
 		color_map = {key: colors[i % len(colors)] for i, key in enumerate(all_keys)}
 
+	# Determine if background should be transparent
+	transparent = bg_color is None or bg_color == 'none' or bg_color == 'transparent'
+
 	for key, sub_dict in data_dict.items():
 		fig, ax = plt.subplots(figsize=figsize)
+		
+		if not transparent:
+			fig.patch.set_facecolor(bg_color)
+			ax.set_facecolor(bg_color)
+		else:
+			fig.patch.set_alpha(0)  # Make figure background transparent
+			ax.set_alpha(0)         # Make axes background transparent
 
 		labels = list(sub_dict.keys())
 		values = list(sub_dict.values())
@@ -77,17 +95,57 @@ def generate_individual_pie_charts(data_dict, color_map=None, figsize=(6, 6), tw
 			)
 
 		ax.set_title(f'{key}\nTotal: {total}', fontsize=14, fontweight='bold', pad=28)
-		
+
+		# Add date text to bottom right corner of specific pie charts
+		if key in ["ETOs Respondidos", "MPs Ativas", "PSIs Instaladas"]:
+			fig.text(0.95, 0.02, current_date, 
+					 fontsize=10, ha='right', va='bottom',
+					 fontweight='bold', color='#180533')
+
 		plt.tight_layout()
-		fig.savefig(f'./output/criticidade/{key}.png', dpi=300)
+		
+		# Save with transparency if requested
+		fig.savefig(f'./output/criticidade/{key}.png', dpi=300, 
+				   transparent=transparent, bbox_inches='tight')
 		plt.close(fig)
 
-	# Generate separate legend
-	fig, ax = plt.subplots(figsize=(6, 2))
+	# Generate two separate legends
 	legend_elements = [
 		plt.Rectangle((0, 0), 1, 1, facecolor=color_map.get(k, '#888888'), label=labels_legend.get(k, k))
 		for k in all_keys
 	]
+	
+	# Vertical legend (single column)
+	fig, ax = plt.subplots(figsize=(3, max(2, len(all_keys) * 0.3)))
+	
+	if not transparent:
+		fig.patch.set_facecolor(bg_color)
+	else:
+		fig.patch.set_alpha(0)
+	
+	ax.axis('off')
+	ax.legend(
+		handles=legend_elements,
+		loc='center',
+		fontsize=10,
+		title='Criticidade',
+		title_fontsize=12,
+		frameon=False,
+		ncol=1
+	)
+	fig.tight_layout()
+	fig.savefig('./output/criticidade/legenda_vertical.png', dpi=300, 
+			   bbox_inches='tight', transparent=transparent)
+	plt.close(fig)
+	
+	# Horizontal legend (2 rows) with reduced padding
+	fig, ax = plt.subplots(figsize=(8, 1.5))
+	
+	if not transparent:
+		fig.patch.set_facecolor(bg_color)
+	else:
+		fig.patch.set_alpha(0)
+	
 	ax.axis('off')
 	legend = ax.legend(
 		handles=legend_elements,
@@ -96,10 +154,11 @@ def generate_individual_pie_charts(data_dict, color_map=None, figsize=(6, 6), tw
 		title='Criticidade',
 		title_fontsize=12,
 		frameon=False,
-		ncol=2
+		ncol=max(1, len(all_keys) // 2)
 	)
-	fig.tight_layout()
-	fig.savefig('./output/criticidade/legenda.png', dpi=300, bbox_inches='tight')
+	fig.subplots_adjust(left=0.05, right=0.95, top=0.7, bottom=0.3)
+	fig.savefig('./output/criticidade/legenda_horizontal.png', dpi=300, 
+			   bbox_inches='tight', transparent=transparent)
 	plt.close(fig)
 
 	print(f"Saved {len(data_dict)} plots to ./output/criticidade/")
@@ -242,75 +301,86 @@ def generate_combined_pie_chart_with_obs(data_dict, color_map=None, figsize=(15,
 
 	return fig
 
-def plot_trend(data_dict, num_months=12):
+def plot_trend(data_dict, history_dict, num_months=12):
 	"""
-	Plots a line graph of summed values per category for recent months (ignoring PSI).
+	Plots a line graph with consistent category colors using Matplotlib's default cycle.
 	
 	Args:
-		data_dict (dict): Nested dictionary with structure {date: {category: {sub_key: value}}}
-		num_months (int): Number of recent months to display (default: 12)
+		data_dict (dict): Current data {date: {category: {sub_key: value}}}
+		history_dict (dict): Historical data (same structure)
+		num_months (int): Number of months to display (default: 12)
 	"""
-	# Convert to datetime and sort chronologically
-	date_objs = sorted([datetime.strptime(d, "%m/%y") for d in data_dict.keys()])
+	# Generate date strings for lookups (mm/yy format)
+	date_strings = get_month_year_list_offset(start_date=datetime.now() - relativedelta(months=1), months=-num_months + 1)
+	selected_dates = [datetime.strptime(d, "%m/%y") for d in date_strings]
 	
-	# Select most recent months
-	selected_dates = date_objs[-num_months:] if len(date_objs) > num_months else date_objs
-	
-	# Prepare data structure: {category: [sum1, sum2, ...]}
+	# Collect all categories (ignoring "PSI")
 	categories = set()
-	for date_obj in selected_dates:
-		date_str = date_obj.strftime("%m/%y")
-		for category in data_dict[date_str].keys():
-			if category != "PSI":
-				categories.add(category)
+	for date_str in date_strings:
+		if date_str in data_dict:
+			categories.update(cat for cat in data_dict[date_str] if cat != "PSIs Instaladas")
+		if date_str in history_dict:
+			categories.update(cat for cat in history_dict[date_str] if cat != "PSIs Instaladas")
 	
-	plot_data = {category: [] for category in categories}
+	# ====== CRITICAL: SORT CATEGORIES ALPHABETICALLY ====== #
+	sorted_categories = sorted(categories)
+	# ====================================================== #
 	
-	# Calculate sums for selected dates
-	for date_obj in selected_dates:
-		date_str = date_obj.strftime("%m/%y")
-		for category in categories:
-			if category in data_dict[date_str]:
-				plot_data[category].append(sum(data_dict[date_str][category].values()))
-			else:
-				plot_data[category].append(0)
+	# Initialize plot data with None (for gaps)
+	plot_data = {cat: [None] * len(date_strings) for cat in sorted_categories}
 	
-	# Create plot with optimized layout
+	# Fill available data
+	for i, date_str in enumerate(date_strings):
+		history_source = history_dict if date_str in history_dict else None
+		data_source = data_dict if date_str in data_dict else None
+
+		for cat in sorted_categories:
+			if history_source and cat in history_source[date_str]:
+				plot_data[cat][i] = sum(history_source[date_str][cat].values())
+			elif data_source and cat in data_source[date_str]:
+				plot_data[cat][i] = sum(data_source[date_str][cat].values())
+	
+	# Create plot
 	fig = plt.figure(figsize=(10, 6))
 	
-	# Plot each category with distinct style
-	for category, values in plot_data.items():
-		plt.plot(selected_dates, values, marker='o', linewidth=2, label=category)
+	# ====== PLOT IN SORTED ORDER ====== #
+	for cat in sorted_categories:
+		plt.plot(
+			selected_dates, 
+			plot_data[cat],
+			marker='o',
+			linewidth=2,
+			label=cat
+			# NO COLOR SPECIFIED - LET MATPLOTLIB HANDLE IT
+		)
+	# ================================================ #
 	
-	# Configure plot appearance
-	plt.title(f"Tendência")
-	plt.xlabel("Mês")
+	# Configure plot
+	plt.title("Tendência Obsolescência")
 	plt.ylabel("Total")
 	plt.grid(True, linestyle='--', alpha=0.7)
 	
-	# Set x-axis to show exactly one tick per month
+	# Date formatting
 	ax = plt.gca()
 	ax.set_xticks(selected_dates)
 	ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%y"))
-	plt.gcf().autofmt_xdate(rotation=45, ha='center')  # Auto-rotate dates
+	plt.gcf().autofmt_xdate(rotation=45, ha='center')
 	
-	# Place legend outside the plot area (top-right corner)
+	# ====== LEGEND AT THE BOTTOM ====== #
 	plt.legend(
-		loc='upper left', 
-		bbox_to_anchor=(1, 1),
-		frameon=True
+		loc='upper center',
+		bbox_to_anchor=(0.5, -0.15),
+		frameon=True,
+		ncol=3  # Optional: arrange legend in columns
 	)
+	# ================================= #
 	
-	# Adjust layout to make space for external legend
-	plt.tight_layout(rect=[0, 0, 0.85, 1])  # Reserve 15% space on right
-	
-	# Save graph
+	plt.tight_layout(rect=[0, 0, 1, 0.95])
 	os.makedirs('output', exist_ok=True)
 	fig.savefig('./output/Obsolescência Tendência.png', dpi=300, bbox_inches='tight')
 	plt.close(fig)
-
+	
 	print("Plot saved to ./output/Obsolescência Tendência.png")
-
 	return fig
 
 def plot_individual_trend(data_dict, output_dir="./output/tendências", num_months=12, color_dict=None):
@@ -366,12 +436,11 @@ def plot_individual_trend(data_dict, output_dir="./output/tendências", num_mont
 		line_color = color_dict[category]
 		
 		# Plot the line
-		plt.plot(selected_dates, values, marker='o', linewidth=2, 
-				 color=line_color)
+		plt.plot(selected_dates, values, marker='o', linewidth=2, color=line_color)
 		
 		# Configure plot appearance
-		plt.title(f"{category} Tendência")
-		plt.xlabel("Data")
+		plt.title(f"{category} Tendência Obsolescência")
+		# plt.xlabel("Data")
 		plt.ylabel("Total")
 		plt.grid(True, linestyle='--', alpha=0.7)
 		
@@ -421,11 +490,11 @@ def plot_obsolescence_vs_totals(data_dict, totals_dict):
 	
 	# Prepare categories: non-PSI and PSI separately
 	non_psi_categories = sorted(
-		set(data_categories.keys()) & set(total_categories.keys()) - {"PSI"}
+		set(data_categories.keys()) & set(total_categories.keys()) - {"PSIs Instaladas"}
 	)
 	
 	# Check if PSI exists in both datasets
-	include_psi = "PSI" in data_categories and "PSI" in total_categories
+	include_psi = "PSIs Instaladas" in data_categories and "PSIs Instaladas" in total_categories
 	
 	if not non_psi_categories and not include_psi:
 		print("Error: No valid categories found")
@@ -433,7 +502,7 @@ def plot_obsolescence_vs_totals(data_dict, totals_dict):
 	
 	# Create figure with proportional width allocation
 	fig = plt.figure(figsize=(14, 7))
-	fig.suptitle(f"Obsolescência x Total ({recent_date})", fontsize=16, y=0.98)
+	fig.suptitle(f"Registros de Obsolescência x Todos os Registros ({recent_date})", fontsize=16, y=0.98)
 	
 	# Create grid layout with proportional widths
 	width_ratios = [4, 1] if include_psi else [1, 0]
@@ -484,8 +553,8 @@ def plot_obsolescence_vs_totals(data_dict, totals_dict):
 	# Plot PSI category on the right subplot if available
 	if include_psi:
 		ax2 = fig.add_subplot(gs[1])
-		psi_obsolescence = sum(data_categories["PSI"].values())
-		psi_total = total_categories["PSI"]
+		psi_obsolescence = sum(data_categories["PSIs Instaladas"].values())
+		psi_total = total_categories["PSIs Instaladas"]
 		
 		x = np.array([0])  # Single category position
 		width = 0.5
@@ -498,7 +567,7 @@ def plot_obsolescence_vs_totals(data_dict, totals_dict):
 		# ax2.set_title("PSI Category", pad=15)
 		# ax2.set_ylabel("Ocorrências", fontsize=12)
 		ax2.set_xticks(x)
-		ax2.set_xticklabels(["PSI"])
+		ax2.set_xticklabels(["PSIs Instaladas"])
 		ax2.grid(axis='y', linestyle='--', alpha=0.7)
 		
 		# Set independent y-axis limits for PSI
@@ -516,7 +585,7 @@ def plot_obsolescence_vs_totals(data_dict, totals_dict):
 		# Place legend in the top right of the figure
 		fig.legend(
 			legend_handles,
-			['Obsolescência', 'Total'],
+			['Obsolescência', 'Todos os Registros'],
 			loc='upper right',
 			bbox_to_anchor=(0.9, 1),
 			ncol=1,  # Single column
@@ -534,18 +603,45 @@ def plot_obsolescence_vs_totals(data_dict, totals_dict):
 
 	print("Plot saved to ./output/Obsolescência x Total.png")
 
-def plot_psi_data(data_dict, n_months=None):
-	# Parse dates and sort chronologically
+def plot_psi_data(data_dict, start_date, n_months=None):
+	# Parse dates and find min/max dates
 	parsed_data = []
 	for date_str, value in data_dict.items():
 		month, year = map(int, date_str.split('/'))
 		dt = datetime(year + 2000, month, 1)  # Convert to datetime
 		parsed_data.append((dt, date_str, value))
 	
-	# Sort by datetime
-	parsed_data.sort(key=lambda x: x[0])
+	if not parsed_data:
+		print("No data to plot")
+		return None
+
+	if n_months:
+		# Find min and max dates in the dataset
+		min_date = min(dt for dt, _, _ in parsed_data)
+		max_date = start_date
+		
+		# Create complete sequence of months from min_date to max_date
+		current = min_date
+		complete_sequence = []
+		while current <= max_date:
+			date_str = f"{current.month:02d}/{current.year % 100:02d}"
+			complete_sequence.append((current, date_str))
+			current += relativedelta(months=1)
+		
+		# Create complete dataset with zeros for missing months
+		complete_data = {}
+		for dt, date_str in complete_sequence:
+			complete_data[date_str] = data_dict.get(date_str, 0)
+		
+		# Re-parse the complete data and sort
+		parsed_data = []
+		for date_str, value in complete_data.items():
+			month, year = map(int, date_str.split('/'))
+			dt = datetime(year + 2000, month, 1)
+			parsed_data.append((dt, date_str, value))
+		parsed_data.sort(key=lambda x: x[0])
 	
-	# Calculate cumulative sums for line graph
+	# Calculate cumulative sums for the entire history
 	cumulative = 0
 	bar_values = []
 	line_values = []
@@ -559,7 +655,7 @@ def plot_psi_data(data_dict, n_months=None):
 		labels.append(date_str)
 		dates.append(dt)
 	
-	# Apply month limit if specified
+	# Apply month limit if specified (show most recent n_months)
 	if n_months and n_months < len(parsed_data):
 		bar_values = bar_values[-n_months:]
 		line_values = line_values[-n_months:]
@@ -571,22 +667,22 @@ def plot_psi_data(data_dict, n_months=None):
 	
 	# Plot bar graph
 	ax1.bar(labels, bar_values, color='skyblue', alpha=0.7, width=0.6)
-	# ax1.set_xlabel('Month/Year')
 	ax1.set_ylabel('Variação mensal', color='tab:blue')
 	ax1.tick_params(axis='y', labelcolor='tab:blue')
+	ax1.yaxis.set_major_locator(plt.MaxNLocator(integer=True))
 	
 	# Create secondary axis for line graph
 	ax2 = ax1.twinx()
 	ax2.plot(labels, line_values, color='tab:red', marker='o', linewidth=2)
 	ax2.set_ylabel('Total cumulativo', color='tab:red')
 	ax2.tick_params(axis='y', labelcolor='tab:red')
+	ax2.yaxis.set_major_locator(plt.MaxNLocator(integer=True))
 	
 	# Formatting
-	plt.title('Variação Mensal PSI')
+	plt.title('Obsolescências resolvidas por PSI: Variação Mensal + Cumulativo')
 	plt.grid(True, linestyle='--', alpha=0.7)
 	plt.gcf().autofmt_xdate(rotation=45, ha='center')  # Auto-rotate dates
 	plt.tight_layout()
-	# plt.show()
 
 	# Save graph
 	os.makedirs('output', exist_ok=True)
@@ -594,7 +690,6 @@ def plot_psi_data(data_dict, n_months=None):
 	plt.close(fig)
 
 	print("Plot saved to ./output/Variação Mensal PSI.png")
-
 	return fig
 
 if __name__ == "__main__":
@@ -612,9 +707,40 @@ if __name__ == "__main__":
 			psi_history_data = json.load(f)
 		print("Data loaded successfully from ./data_dump/psi_history.json")
 
+		with open('./data_dump/eto_history.json', 'r', encoding='utf-8') as f:
+			eto_history_data = json.load(f)
+		print("Data loaded successfully from ./data_dump/eto_history.json")
+
+		with open('./data_dump/eto_answered_history.json', 'r', encoding='utf-8') as f:
+			eto_answered_history_data = json.load(f)
+		print("Data loaded successfully from ./data_dump/eto_answered_history.json")
+
+		with open('./data_dump/smp_history.json', 'r', encoding='utf-8') as f:
+			smp_history_data = json.load(f)
+		print("Data loaded successfully from ./data_dump/smp_history.json")
+
+		history_dict = {}
+		for date, value in eto_history_data.items():
+			if date in history_dict:
+				history_dict[date]["ETOs Aprovados"] = {'t': value}
+			else:
+				history_dict[date] = {"ETOs Aprovados": {'t': value}}
+
+		for date, value in eto_answered_history_data.items():
+			if date in history_dict:
+				history_dict[date]["ETOs Respondidos"] = {'t': value}
+			else:
+				history_dict[date] = {"ETOs Respondidos": {'t': value}}
+
+		for date, value in smp_history_data.items():
+			if date in history_dict:
+				history_dict[date]["SMPs Pendentes"] = {'t': value}
+			else:
+				history_dict[date] = {"SMPs Pendentes": {'t': value}}
+
 		# Set label maps
 		labels_graph = {
-			"1": " PUV", "2": "Alto Crít.", "3": "Baixo Crít.",
+			"1": "PUV", "2": "Alto Crít.", "3": "Baixo Crít.",
 			"4": "Não Crít.", "5": "Livre Man.", "6": "N/A",
 			"NA": "Diversos"
 		}
@@ -669,27 +795,28 @@ if __name__ == "__main__":
 
 		# Set pie OBS comments
 		obs = [
-			"    Todos os gráficos referem-se apenas à obsolescência",
-			"    ETOs: Aprovados",
+			"\n    Todos os gráficos referem-se apenas à obsolescência",
+			"\n    ETOs: Aprovados",
 			"    SMTs: Pendentes de encerramento",
-			"    MPs: A instalar",
+			"    MPs: Ativas",
 			"    PSIs: Instaladas",
-			"    SMPs: Pendentes"
+			"    SMPs: Pendentes",
+			f"\n    Data: {(datetime.now() + relativedelta(months=-1)).strftime("%m/%y")}"
 		]
 
-		# Plot pies
-		fig_pie = generate_combined_pie_chart_with_obs(data_dict=sample_data, color_map=custom_colors_B2, labels_graph=labels_graph, labels_legend=labels_legend, obs_text=obs, obs_title="OBS")
+		# # Plot pies
+		# generate_combined_pie_chart_with_obs(data_dict=sample_data, color_map=custom_colors_B2, labels_graph=labels_graph, labels_legend=labels_legend, obs_text=obs, obs_title="OBS")
 		generate_individual_pie_charts(data_dict=sample_data, color_map=custom_colors_B2, figsize=(6, 6), two_pointer=False, labels_graph=labels_graph, labels_legend=labels_legend)
 		
 		# Plot trends
-		fig_line = plot_trend(data_dict=sample_data, num_months=12)
-		plot_individual_trend(data_dict=sample_data, num_months=12)
+		plot_trend(data_dict=sample_data, num_months=12, history_dict=history_dict)
+		# plot_individual_trend(data_dict=sample_data, num_months=12)
 
 		# Plot bar comparison obsolescence against total
 		plot_obsolescence_vs_totals(data_dict=sample_data, totals_dict=totals_data)
 
 		# Plot PSI trend and monthly increase
-		plot_psi_data(data_dict=psi_history_data, n_months=12)
+		plot_psi_data(data_dict=psi_history_data, start_date=datetime.now() + relativedelta(months=-1), n_months=12)
 
 	except FileNotFoundError:
 		print("File ./data_dump/results.json not found.")
